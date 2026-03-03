@@ -1,0 +1,475 @@
+"""Paillier encryption library for partially homomorphic encryption."""
+
+#
+#  Copyright 2019 The FATE Authors. All Rights Reserved.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+
+from collections.abc import Mapping
+from encryption.fixedpoint import FixedPointNumber
+from encryption import gmpy_math
+import random,time
+import dill as pickle
+
+class PaillierKeypair(object):
+    def __init__(self):
+        pass
+
+    @staticmethod
+    def generate_keypair(n_length=1024, is_extended=False):
+        """return a new :class:`PaillierPublicKey` and :class:`PaillierPrivateKey`.
+        """
+        k = p = q = n = None
+        n_len = 0
+
+        while n_len != 2 * n_length:
+            p = gmpy_math.getprimeover(n_length)
+            q = p
+            while q == p:
+                q = gmpy_math.getprimeover(n_length)
+            n = p * q
+            n_len = n.bit_length()
+
+        if is_extended:
+            k = gmpy_math.getprimeover(n_length)
+
+        public_key = PaillierPublicKey(n,k)
+        private_key = PaillierPrivateKey(public_key, p, q)
+
+        return public_key, private_key
+    
+    @staticmethod
+    def generate_commmon_keypair(n_length, common_key, message):
+        seed_p = f"{common_key}|{message}|p"
+        p = gmpy_math.getprime_withseed(n_length, seed_p)
+        seed_q = f"{common_key}|{message}|q"
+        q = gmpy_math.getprime_withseed(n_length, seed_q)
+        seed_k = f"{common_key}|{message}|k"
+        k = gmpy_math.getprime_withseed(n_length, seed_k)
+        n=p*q
+
+        public_key = PaillierPublicKey(n,k)
+        private_key = PaillierPrivateKey(public_key, p, q)
+
+        return public_key, private_key
+
+
+
+class PaillierPublicKey(object):
+    """Contains a public key and associated encryption methods.
+    """
+
+    def __init__(self, n, k = None):
+        self.g = n + 1
+        self.n = n
+        self.nsquare = n * n
+        self.max_int = n // 3 - 1
+        if k != None:
+            self.param = k * self.nsquare
+
+    def __repr__(self):
+        hashcode = hex(hash(self))[2:]
+        return "<PaillierPublicKey {}>".format(hashcode[:10])
+
+    def __eq__(self, other):
+        return self.n == other.n
+
+    def __hash__(self):
+        return hash(self.n)
+
+    def apply_obfuscator(self, ciphertext, random_value=None):
+        """
+        """
+        #r = random_value or random.SystemRandom().randrange(1, self.n)
+        r = random_value or random.randint(1, self.n - 1)
+        #time_flag = time.time()
+        obfuscator = gmpy_math.powmod(r, self.n, self.nsquare)
+
+        return (ciphertext * obfuscator) % self.nsquare
+
+    def raw_encrypt(self, plaintext, random_value=None):
+        """
+        """
+        #print(plaintext.bit_length())
+        if not isinstance(plaintext, int):
+            raise TypeError("plaintext should be int, but got: %s" %
+                            type(plaintext))
+        
+        if plaintext >= (self.n - self.max_int) and plaintext < self.n:
+            # Very large plaintext, take a sneaky shortcut using inverses
+            neg_plaintext = self.n - plaintext  # = abs(plaintext - nsquare)
+            neg_ciphertext = (self.n * neg_plaintext + 1) % self.nsquare
+            ciphertext = gmpy_math.invert(neg_ciphertext, self.nsquare)
+        else:
+            ciphertext = (self.n * plaintext + 1) % self.nsquare
+        #time_flag = time.time()
+        ciphertext = self.apply_obfuscator(ciphertext, random_value)
+        # print(ciphertext.bit_length())
+        #print("app time: ", 1000*(time.time()-time_flag))
+        return ciphertext
+
+    def encrypt(self, value, precision=None, random_value=None, is_extended=False):
+        """Encode and Paillier encrypt a real number value.
+        """
+        if is_extended and isinstance(value, int):
+            precision = None
+        #time_flag = time.time()
+        encoding = FixedPointNumber.encode(value, self.n, self.max_int, precision)
+        #print("time is: ", 1000*(time.time()-time_flag))
+        if is_extended and random_value == None:
+            raise ValueError("random_value is required in the extended paillier scheme")
+        
+        #time_flag = time.time()
+        ciphertext = self.raw_encrypt(encoding.encoding, random_value)
+        # print("time is: ", 1000*(time.time()-time_flag))
+        if not is_extended:
+            encryptednumber = PaillierEncryptedNumber(self, ciphertext, encoding.exponent)
+            # if random_value is None:
+            #     encryptednumber.apply_obfuscator()
+        else:
+            encryptednumber = ExtendedPaillierEncryptedNumber(self.param, ciphertext, encoding.exponent)
+
+        # serialized_a = pickle.dumps(encryptednumber)
+        # print(len(serialized_a)/1024)
+        return encryptednumber
+    
+
+    def encrypt_with_preprocess(self, value, random_value_power_N, precision=None):
+        """Encode and Paillier encrypt a real number value.
+        """
+        if isinstance(value, int):
+            precision = None
+        encoding = FixedPointNumber.encode(value, self.n, self.max_int, precision)
+        #print(encoding.exponent)
+        plaintext = encoding.encoding
+        if plaintext >= (self.n - self.max_int) and plaintext < self.n:
+            # Very large plaintext, take a sneaky shortcut using inverses
+            neg_plaintext = self.n - plaintext  # = abs(plaintext - nsquare)
+            neg_ciphertext = (self.n * neg_plaintext + 1) % self.nsquare
+            ciphertext = gmpy_math.invert(neg_ciphertext, self.nsquare)
+        else:
+            ciphertext = (self.n * plaintext + 1) % self.nsquare
+        ciphertext = (ciphertext * random_value_power_N) % self.nsquare
+        encryptednumber = ExtendedPaillierEncryptedNumber(self.param, ciphertext, encoding.exponent)
+        return encryptednumber
+
+
+
+class PaillierPrivateKey(object):
+    """Contains a private key and associated decryption method.
+    """
+
+    def __init__(self, public_key, p, q):
+        if not p * q == public_key.n:
+            raise ValueError("given public key does not match the given p and q")
+        if p == q:
+            raise ValueError("p and q have to be different")
+        self.public_key = public_key
+        if q < p:
+            self.p = q
+            self.q = p
+        else:
+            self.p = p
+            self.q = q
+        self.psquare = self.p * self.p
+        self.qsquare = self.q * self.q
+        self.q_inverse = gmpy_math.invert(self.q, self.p)
+        self.hp = self.h_func(self.p, self.psquare)
+        self.hq = self.h_func(self.q, self.qsquare)
+
+    def __eq__(self, other):
+        return self.p == other.p and self.q == other.q
+
+    def __hash__(self):
+        return hash((self.p, self.q))
+
+    def __repr__(self):
+        hashcode = hex(hash(self))[2:]
+
+        return "<PaillierPrivateKey {}>".format(hashcode[:10])
+
+    def h_func(self, x, xsquare):
+        """Computes the h-function as defined in Paillier's paper page.
+        """
+        return gmpy_math.invert(self.l_func(gmpy_math.powmod(self.public_key.g,
+                                                             x - 1, xsquare), x), x)
+
+    def l_func(self, x, p):
+        """computes the L function as defined in Paillier's paper.
+        """
+
+        return (x - 1) // p
+
+    def crt(self, mp, mq):
+        """the Chinese Remainder Theorem as needed for decryption.
+           return the solution modulo n=pq.
+       """
+        u = (mp - mq) * self.q_inverse % self.p
+        x = (mq + (u * self.q)) % self.public_key.n
+
+        return x
+
+    def raw_decrypt(self, ciphertext):
+        """return raw plaintext.
+        """
+        if not isinstance(ciphertext, int):
+            raise TypeError("ciphertext should be an int, not: %s" %
+                            type(ciphertext))
+
+        mp = self.l_func(gmpy_math.powmod(ciphertext,
+                                          self.p - 1, self.psquare),
+                         self.p) * self.hp % self.p
+
+        mq = self.l_func(gmpy_math.powmod(ciphertext,
+                                          self.q - 1, self.qsquare),
+                         self.q) * self.hq % self.q
+
+        return self.crt(mp, mq)
+
+    def decrypt(self, encrypted_number, is_extended = False):
+        """return the decrypted & decoded plaintext of encrypted_number.
+        """
+        if not is_extended:
+            if not isinstance(encrypted_number, PaillierEncryptedNumber):
+                raise TypeError("encrypted_number should be an PaillierEncryptedNumber, \
+                                not: %s" % type(encrypted_number))
+
+            if self.public_key != encrypted_number.public_key:
+                raise ValueError("encrypted_number was encrypted against a different key!")  
+            encoded = self.raw_decrypt(encrypted_number.ciphertext())
+        else:
+            if not isinstance(encrypted_number, ExtendedPaillierEncryptedNumber):
+                raise TypeError("encrypted_number should be an ExtendedPaillierEncryptedNumber, \
+                                not: %s" % type(encrypted_number))
+            if self.public_key.param != encrypted_number.param:
+                raise ValueError("extended_encrypted_number was encrypted against a different param!")
+            encoded = self.raw_decrypt(encrypted_number.ciphertext)
+
+        encoded = FixedPointNumber(encoded,
+                                   encrypted_number.exponent,
+                                   self.public_key.n,
+                                   self.public_key.max_int)
+        decrypt_value = encoded.decode()
+
+        return decrypt_value
+
+    def verify(self, extended_encrypted_number, random_values, is_preprocess = False):
+        if not isinstance(extended_encrypted_number, ExtendedPaillierEncryptedNumber):
+            raise TypeError("Type ExtendedPaillierEncryptedNumber is required, not: %s" % type(extended_encrypted_number))
+        extended_encrypted_number.ciphertext = extended_encrypted_number.ciphertext % self.public_key.nsquare
+        decrypt_value = self.decrypt(extended_encrypted_number, True)
+        #print(decrypt_value)
+        random_value = 1
+        for value in random_values:
+            random_value = (random_value * value) % self.public_key.nsquare
+        precision = pow(10, extended_encrypted_number.exponent + 1)
+        #print(extended_encrypted_number.exponent)
+        if not is_preprocess:
+            encrypted_number = self.public_key.encrypt(decrypt_value, precision, random_value, True)
+        else:
+            encrypted_number = self.public_key.encrypt_with_preprocess(decrypt_value, random_value, precision)
+        if not encrypted_number.ciphertext == extended_encrypted_number.ciphertext :
+            #raise ValueError("Validation failed!")
+            print("Validation failed!")
+        return decrypt_value
+    
+
+class PaillierEncryptedNumber(object):
+    """Represents the Paillier encryption of a float or int.
+    """
+
+    def __init__(self, public_key, ciphertext, exponent=0):
+        self.public_key = public_key
+        self.__ciphertext = ciphertext
+        self.exponent = exponent
+        self.__is_obfuscator = False
+
+        if not isinstance(self.__ciphertext, int):
+            raise TypeError("ciphertext should be an int, not: %s" % type(self.__ciphertext))
+        if not isinstance(self.public_key, PaillierPublicKey):
+            raise TypeError("public_key should be a PaillierPublicKey, not: %s" % type(self.public_key))
+
+    def ciphertext(self, be_secure=True):
+        """return the ciphertext of the PaillierEncryptedNumber.
+        """
+        if be_secure and not self.__is_obfuscator:
+            self.apply_obfuscator()
+        return self.__ciphertext
+
+    def apply_obfuscator(self):
+        """ciphertext by multiplying by r ** n with random r
+        """
+        self.__ciphertext = self.public_key.apply_obfuscator(self.__ciphertext)
+        self.__is_obfuscator = True
+
+    def __add__(self, other):
+        if isinstance(other, PaillierEncryptedNumber):
+            return self.__add_encryptednumber(other)
+        else:
+            return self.__add_scalar(other)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        return self + (other * -1)
+
+    def __rsub__(self, other):
+        return other + (self * -1)
+
+    def __rmul__(self, scalar):
+        return self.__mul__(scalar)
+
+    def __truediv__(self, scalar):
+        return self.__mul__(1 / scalar)
+
+    def __mul__(self, scalar):
+        """return Multiply by an scalar(such as int, float)
+        """
+
+        encode = FixedPointNumber.encode(scalar, self.public_key.n, self.public_key.max_int)
+        plaintext = encode.encoding
+
+        if plaintext < 0 or plaintext >= self.public_key.n:
+            raise ValueError("Scalar out of bounds: %i" % plaintext)
+
+        if plaintext >= self.public_key.n - self.public_key.max_int:
+            # Very large plaintext, play a sneaky trick using inverses
+            neg_c = gmpy_math.invert(self.ciphertext(False), self.public_key.nsquare)
+            neg_scalar = self.public_key.n - plaintext
+            ciphertext = gmpy_math.powmod(neg_c, neg_scalar, self.public_key.nsquare)
+        else:
+            ciphertext = gmpy_math.powmod(self.ciphertext(False), plaintext, self.public_key.nsquare)
+
+        exponent = self.exponent + encode.exponent
+
+        return PaillierEncryptedNumber(self.public_key, ciphertext, exponent)
+
+    def increase_exponent_to(self, new_exponent):
+        """return PaillierEncryptedNumber:
+           new PaillierEncryptedNumber with same value but having great exponent.
+        """
+        if new_exponent < self.exponent:
+            raise ValueError("New exponent %i should be great than old exponent %i" % (new_exponent, self.exponent))
+
+        factor = pow(FixedPointNumber.BASE, new_exponent - self.exponent)
+        new_encryptednumber = self.__mul__(factor)
+        new_encryptednumber.exponent = new_exponent
+
+        return new_encryptednumber
+
+    def decrease_exponent_to(self, new_exponent):
+        """return PaillierEncryptedNumber:
+           new PaillierEncryptedNumber with same value but having great exponent.
+        """
+        if new_exponent > self.exponent:
+            raise ValueError("New exponent %i should be smaller than old exponent %i" % (new_exponent, self.exponent))
+
+        factor = pow(FixedPointNumber.BASE, self.exponent - new_exponent)
+        new_encryptednumber = self.__mul__(factor)
+        new_encryptednumber.exponent = new_exponent
+
+        return new_encryptednumber
+
+    def __align_exponent(self, x, y):
+        """return x,y with same exponet
+        """
+        if x.exponent < y.exponent:
+            x = x.increase_exponent_to(y.exponent)
+        elif x.exponent > y.exponent:
+            y = y.increase_exponent_to(x.exponent)
+
+        return x, y
+
+    def __add_scalar(self, scalar):
+        """return PaillierEncryptedNumber: z = E(x) + y
+        """
+        encoded = FixedPointNumber.encode(scalar,
+                                          self.public_key.n,
+                                          self.public_key.max_int,
+                                          max_exponent=self.exponent)
+
+        return self.__add_fixpointnumber(encoded)
+
+    def __add_fixpointnumber(self, encoded):
+        """return PaillierEncryptedNumber: z = E(x) + FixedPointNumber(y)
+        """
+        if self.public_key.n != encoded.n:
+            raise ValueError("Attempted to add numbers encoded against different public keys!")
+
+        # their exponents must match, and align.
+        x, y = self.__align_exponent(self, encoded)
+
+        encrypted_scalar = x.public_key.raw_encrypt(y.encoding, 1)
+        encryptednumber = self.__raw_add(x.ciphertext(False), encrypted_scalar, x.exponent)
+
+        return encryptednumber
+
+    def __add_encryptednumber(self, other):
+        """return PaillierEncryptedNumber: z = E(x) + E(y)
+        """
+        #time_flag = time.time()
+        if self.public_key != other.public_key:
+            raise ValueError("add two numbers have different public key!")
+
+        # their exponents must match, and align.
+        
+        
+        x, y = self.__align_exponent(self, other)
+        encryptednumber = self.__raw_add(x.ciphertext(False), y.ciphertext(False), x.exponent)
+        #print("raw add time: ", 1000*(time.time()-time_flag))
+        return encryptednumber
+
+    def __raw_add(self, e_x, e_y, exponent):
+        """return the integer E(x + y) given ints E(x) and E(y).
+        """
+        ciphertext = e_x * e_y % self.public_key.nsquare
+
+        return PaillierEncryptedNumber(self.public_key, ciphertext, exponent)
+
+
+class ExtendedPaillierEncryptedNumber(object):
+    """Represents the Extended Paillier encryption of a float or int.
+    """
+    def __init__(self, param, ciphertext, exponent):
+        self.param = param
+        self.ciphertext = ciphertext
+        self.exponent = exponent
+
+        if not isinstance(self.ciphertext, int):
+            raise TypeError("ciphertext should be an int, not: %s" % type(self.ciphertext))
+
+        if not isinstance(self.param, int):
+            raise TypeError("param should be an int, not: %s" % type(self.param))
+
+    def __add__(self, other):
+        
+        if isinstance(other, ExtendedPaillierEncryptedNumber):
+            return self.__add_encryptednumber(other)
+        else:
+            raise TypeError("Type ExtendedPaillierEncryptedNumber is required, not: %s" % type(other))
+        
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __add_encryptednumber(self, other):
+        """return ExtendedPaillierEncryptedNumber: z = E(x) + E(y)
+        """
+        #time_flag = time.time()
+        if self.param != other.param:
+            raise ValueError("add two numbers have different public param!")
+        ciphertext = self.ciphertext * other.ciphertext % self.param
+        #print("raw add time: ", 1000*(time.time()-time_flag))
+        return ExtendedPaillierEncryptedNumber(self.param, ciphertext, self.exponent)
